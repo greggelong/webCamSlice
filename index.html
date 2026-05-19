@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>Touch Illusion · Strip Portrait Displacement</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            user-select: none;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        body {
+            background: #000;
+            overflow: hidden;
+            position: fixed;
+            width: 100%;
+            height: 100%;
+            touch-action: none;
+            /* prevents pan/zoom while interacting with canvas */
+        }
+
+        canvas {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            display: block;
+        }
+
+        /* completely hidden UI — no overlays */
+        .hidden-ui {
+            display: none;
+        }
+    </style>
+</head>
+
+<body>
+    <canvas id="glCanvas"></canvas>
+
+    <script>
+        (function () {
+            // -------- DOM elements ----------
+            const canvas = document.getElementById('glCanvas');
+            let ctx = canvas.getContext('2d');
+
+            // Webcam video element
+            const video = document.createElement('video');
+            video.autoplay = true;
+            video.playsInline = true;
+            video.muted = true;
+            video.setAttribute('playsinline', '');
+
+            // ---------- effect state ----------
+            let stripWidthPx = 14;          // current strip width (changes via bottom half drag)
+            let stripsOrder = [];            // mapping: target strip -> source strip index
+            let perStripMirror = [];          // horizontal flip per strip
+
+            let videoReady = false;
+            let animationId = null;
+
+            // canvas dimensions (full window)
+            let canvasW = window.innerWidth;
+            let canvasH = window.innerHeight;
+
+            // ---------- helper: generate fresh random arrangement (shuffle + mirror) ----------
+            function generateRandomArrangement(currentWidth, totalCanvasWidth) {
+                const totalCols = Math.ceil(totalCanvasWidth / currentWidth);
+                if (totalCols <= 0) return { order: [], mirror: [] };
+                let sourceIndices = Array.from({ length: totalCols }, (_, i) => i);
+                // Fisher-Yates shuffle (错位重组)
+                for (let i = sourceIndices.length - 1; i > 0; i--) {
+                    const j = Math.floor(Math.random() * (i + 1));
+                    [sourceIndices[i], sourceIndices[j]] = [sourceIndices[j], sourceIndices[i]];
+                }
+                // per-strip mirror flag (翻转/镜像) ~48% chance
+                const mirrorFlags = new Array(totalCols);
+                for (let i = 0; i < totalCols; i++) {
+                    mirrorFlags[i] = Math.random() < 0.48;
+                }
+                return { order: sourceIndices, mirror: mirrorFlags };
+            }
+
+            // rebuild arrangement based on current stripWidth & canvas dimensions
+            function rebuildArrangement() {
+                const totalCols = Math.ceil(canvasW / stripWidthPx);
+                const { order, mirror } = generateRandomArrangement(stripWidthPx, canvasW);
+                stripsOrder = order;
+                perStripMirror = mirror;
+                // safety: ensure length matches (rare but if totalCols changes due to rounding)
+                while (stripsOrder.length < totalCols) {
+                    stripsOrder.push(stripsOrder.length);
+                    perStripMirror.push(false);
+                }
+            }
+
+            // reshuffle: generate new random arrangement without changing strip width
+            function reshuffleStrips() {
+                const totalCols = Math.ceil(canvasW / stripWidthPx);
+                const { order, mirror } = generateRandomArrangement(stripWidthPx, canvasW);
+                stripsOrder = order;
+                perStripMirror = mirror;
+                // ensure length
+                while (stripsOrder.length < totalCols) {
+                    stripsOrder.push(stripsOrder.length);
+                    perStripMirror.push(false);
+                }
+                // force redraw on next frame
+            }
+
+            // update strip width (clamped) -> rebuild arrangement
+            function setStripWidth(newWidth) {
+                let clamped = Math.min(Math.max(newWidth, 5), 48); // min 5px, max 48px for dramatic effect
+                if (stripWidthPx === clamped) return;
+                stripWidthPx = clamped;
+                rebuildArrangement();   // new strip width changes column count -> new random layout
+            }
+
+            // ----- CORE RENDERING: apply strip reorder + mirror to source ImageData -----
+            function applyStripEffectToImageData(sourceImageData, targetCtx, outWidth, outHeight) {
+                const { width, height, data } = sourceImageData;
+                if (width !== outWidth || height !== outHeight) return false;
+
+                const totalCols = Math.ceil(width / stripWidthPx);
+                // ensure stripsOrder matches totalCols (in case of async resize)
+                if (stripsOrder.length !== totalCols) {
+                    rebuildArrangement();
+                }
+
+                // clone data to modify
+                const outputData = new Uint8ClampedArray(data.length);
+                outputData.set(data);
+
+                for (let dstCol = 0; dstCol < totalCols; dstCol++) {
+                    const srcCol = stripsOrder[dstCol];
+                    if (srcCol === undefined) continue;
+                    const srcXStart = srcCol * stripWidthPx;
+                    let actualWidth = Math.min(stripWidthPx, width - srcXStart);
+                    if (actualWidth <= 0) continue;
+                    const dstXStart = dstCol * stripWidthPx;
+                    const mirror = perStripMirror[dstCol];
+
+                    for (let y = 0; y < height; y++) {
+                        if (mirror) {
+                            // mirror horizontally inside strip
+                            for (let dx = 0; dx < actualWidth; dx++) {
+                                const srcX = srcXStart + (actualWidth - 1 - dx);
+                                const srcIdx = (y * width + srcX) * 4;
+                                const dstX = dstXStart + dx;
+                                if (dstX >= width) continue;
+                                const dstIdx = (y * width + dstX) * 4;
+                                if (srcIdx + 3 < outputData.length && dstIdx + 3 < outputData.length) {
+                                    outputData[dstIdx] = data[srcIdx];
+                                    outputData[dstIdx + 1] = data[srcIdx + 1];
+                                    outputData[dstIdx + 2] = data[srcIdx + 2];
+                                    outputData[dstIdx + 3] = data[srcIdx + 3];
+                                }
+                            }
+                        } else {
+                            // normal copy
+                            for (let dx = 0; dx < actualWidth; dx++) {
+                                const srcX = srcXStart + dx;
+                                const srcIdx = (y * width + srcX) * 4;
+                                const dstX = dstXStart + dx;
+                                if (dstX >= width) continue;
+                                const dstIdx = (y * width + dstX) * 4;
+                                if (srcIdx + 3 < outputData.length && dstIdx + 3 < outputData.length) {
+                                    outputData[dstIdx] = data[srcIdx];
+                                    outputData[dstIdx + 1] = data[srcIdx + 1];
+                                    outputData[dstIdx + 2] = data[srcIdx + 2];
+                                    outputData[dstIdx + 3] = data[srcIdx + 3];
+                                }
+                            }
+                        }
+                    }
+                }
+
+                const resultImageData = new ImageData(outputData, width, height);
+                targetCtx.putImageData(resultImageData, 0, 0);
+                return true;
+            }
+
+            // draw live webcam frame with current strip rearrangement
+            function drawDisplacedFrame() {
+                if (!videoReady || video.readyState < 2) return;
+
+                // offscreen canvas to capture video frame
+                const offCanvas = document.createElement('canvas');
+                offCanvas.width = canvasW;
+                offCanvas.height = canvasH;
+                const offCtx = offCanvas.getContext('2d');
+                offCtx.drawImage(video, 0, 0, canvasW, canvasH);
+                const frameData = offCtx.getImageData(0, 0, canvasW, canvasH);
+
+                applyStripEffectToImageData(frameData, ctx, canvasW, canvasH);
+            }
+
+            // animation loop
+            function animate() {
+                if (!videoReady) {
+                    // show subtle camera hint
+                    ctx.fillStyle = "#0a0a0a";
+                    ctx.fillRect(0, 0, canvasW, canvasH);
+                    ctx.font = "15px monospace";
+                    ctx.fillStyle = "#aa8866";
+                    ctx.textAlign = "center";
+                    ctx.fillText("⚡ allow camera access", canvasW / 2, canvasH / 2);
+                    ctx.font = "11px monospace";
+                    ctx.fillText("top half → reshuffle  |  bottom half → strip width", canvasW / 2, canvasH / 2 + 40);
+                } else {
+                    drawDisplacedFrame();
+                }
+                requestAnimationFrame(animate);
+            }
+
+            // ---------- INTERACTION: mouse + touch (no UI, no buttons) ----------
+            // map Y coordinate: top half (0..height/2) = reshuffle, bottom half = strip width mapping
+            // For bottom: map vertical position [height/2 .. height] -> strip width [5..48]
+
+            function handleInteraction(clientY) {
+                const rect = canvas.getBoundingClientRect();
+                const relativeY = clientY - rect.top;
+                const normY = Math.min(Math.max(relativeY, 0), rect.height);
+                const midY = rect.height / 2;
+
+                if (normY <= midY) {
+                    // TOP HALF: reshuffle strips (randomize order + mirror)
+                    reshuffleStrips();
+                    // immediate visual feedback: redraw current frame
+                    if (videoReady) drawDisplacedFrame();
+                } else {
+                    // BOTTOM HALF: adjust strip width (map from 5px to 48px)
+                    const t = (normY - midY) / (rect.height - midY);  // 0 at mid, 1 at bottom
+                    let newWidth = Math.floor(5 + t * 43);  // 5 to 48
+                    newWidth = Math.min(Math.max(newWidth, 5), 48);
+                    if (newWidth !== stripWidthPx) {
+                        setStripWidth(newWidth);
+                        if (videoReady) drawDisplacedFrame();
+                    }
+                }
+            }
+
+            // pointer event handler (works for mouse and touch)
+            function onPointerDown(e) {
+                e.preventDefault();   // prevent scrolling or zoom
+                const clientY = e.clientY ?? (e.touches ? e.touches[0].clientY : null);
+                if (clientY !== undefined && clientY !== null) {
+                    handleInteraction(clientY);
+                }
+            }
+
+            // also handle pointer move for continuous width change when dragging on bottom half
+            let isDragging = false;
+
+            function onPointerMove(e) {
+                if (!isDragging) return;
+                e.preventDefault();
+                const clientY = e.clientY ?? (e.touches ? e.touches[0].clientY : null);
+                if (clientY !== undefined && clientY !== null) {
+                    const rect = canvas.getBoundingClientRect();
+                    const relativeY = clientY - rect.top;
+                    if (relativeY > rect.height / 2) {
+                        // only update width if in bottom half (continuous)
+                        const normY = Math.min(Math.max(relativeY, 0), rect.height);
+                        const midY = rect.height / 2;
+                        const t = (normY - midY) / (rect.height - midY);
+                        let newWidth = Math.floor(5 + t * 43);
+                        newWidth = Math.min(Math.max(newWidth, 5), 48);
+                        if (newWidth !== stripWidthPx) {
+                            setStripWidth(newWidth);
+                            if (videoReady) drawDisplacedFrame();
+                        }
+                    }
+                }
+            }
+
+            function onPointerUp(e) {
+                isDragging = false;
+                e.preventDefault();
+            }
+
+            function onPointerLeave(e) {
+                isDragging = false;
+            }
+
+            // attach events: mouse + touch
+            canvas.addEventListener('mousedown', (e) => {
+                e.preventDefault();
+                isDragging = true;
+                onPointerDown(e);
+            });
+            window.addEventListener('mousemove', (e) => {
+                if (isDragging) onPointerMove(e);
+            });
+            window.addEventListener('mouseup', onPointerUp);
+
+            // touch events
+            canvas.addEventListener('touchstart', (e) => {
+                e.preventDefault();
+                isDragging = true;
+                if (e.touches.length) onPointerDown(e);
+            });
+            canvas.addEventListener('touchmove', (e) => {
+                e.preventDefault();
+                if (isDragging && e.touches.length) onPointerMove(e);
+            });
+            canvas.addEventListener('touchend', onPointerUp);
+            canvas.addEventListener('touchcancel', onPointerUp);
+
+            // optional: if mouse leaves canvas while dragging, stop
+            canvas.addEventListener('mouseleave', onPointerLeave);
+
+            // ---------- resize handling: keep fullscreen and rebuild arrangement because column count changes ----------
+            function resizeAndRebuild() {
+                canvasW = window.innerWidth;
+                canvasH = window.innerHeight;
+                canvas.width = canvasW;
+                canvas.height = canvasH;
+                // rebuild arrangement based on new canvas width and current stripWidth
+                rebuildArrangement();
+                if (videoReady && video.readyState >= 2) {
+                    drawDisplacedFrame();
+                }
+            }
+
+            // ---------- camera initialization ----------
+            async function initCamera() {
+                try {
+                    const constraints = {
+                        video: {
+                            width: { ideal: window.innerWidth },
+                            height: { ideal: window.innerHeight },
+                            facingMode: "user"
+                        }
+                    };
+                    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+                    video.srcObject = stream;
+                    await video.play();
+                    videoReady = true;
+                    // initial random arrangement
+                    rebuildArrangement();
+                    // render first frame
+                    setTimeout(() => drawDisplacedFrame(), 30);
+                } catch (err) {
+                    console.error("Camera error:", err);
+                    videoReady = false;
+                    ctx.fillStyle = "#201510";
+                    ctx.fillRect(0, 0, canvasW, canvasH);
+                    ctx.font = "15px monospace";
+                    ctx.fillStyle = "#dd9977";
+                    ctx.textAlign = "center";
+                    ctx.fillText("📷 camera access required", canvasW / 2, canvasH / 2);
+                    ctx.font = "11px monospace";
+                    ctx.fillText("refresh & allow permission", canvasW / 2, canvasH / 2 + 30);
+                }
+            }
+
+            // ---------- setup resize events ----------
+            window.addEventListener('resize', () => {
+                resizeAndRebuild();
+            });
+            window.addEventListener('orientationchange', () => {
+                setTimeout(resizeAndRebuild, 30);
+            });
+            document.addEventListener('fullscreenchange', () => {
+                resizeAndRebuild();
+            });
+
+            // start everything
+            function start() {
+                resizeAndRebuild();
+                initCamera();
+                animate();
+            }
+
+            // ensure canvas context alive
+            function refreshCtx() {
+                ctx = canvas.getContext('2d');
+            }
+            refreshCtx();
+            start();
+        })();
+    </script>
+</body>
+
+</html>
